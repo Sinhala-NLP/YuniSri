@@ -28,6 +28,8 @@ this table can't resolve are left untouched rather than mangled.
 
 from . import legacy as _legacy
 
+SCRIPT = "sinhala"          # which confusion profile / corrector this table uses
+
 DEE = _legacy.DEERGHA        # dual-role deergha / al-lakuna sentinel (see legacy)
 AU  = _legacy.AU             # au-sign sentinel
 
@@ -71,7 +73,7 @@ TAB = {
     151: "\u0dc0\u0dd2",        # වි
     215: "\u0dbb\u0dd3",        # රී
     218: "\u0dbb\u0dca",        # ර්   (repaya: ර + virama)
-    187: "\u0dca\u0dae",        # ්ථ   (touching, e.g. ස්ථ)
+    187: "\u0dae",              # ථ   (ස්ථ gets its ් from a preceding deergha byte)
     242: "\u0dca\u200d\u0dbb",  # ්‍ර  rakaransaya
     # dependent vowel signs
     229: "\u0dcf",              # ා
@@ -81,13 +83,28 @@ TAB = {
     234: "\u0dd4",              # ු
     235: "\u0dd4",              # ු  (contextual variant)
     236: "\u0dd6",              # ූ
-    196: "\u0dd3",              # ී
+    196: "\u0db8",              # ම   (was mis-ID'd as ී; ී is 251)
     251: "\u0dd3",              # ී  (contextual variant)
     # pre-base sign (moved by the reorder), anusvara, and dual-role strokes
     239: "\u0dd9",              # ෙ  (pre-base; long ේ / ො / ෝ resolved via DEE)
     240: AU,                    # ෞ completion (ෙ C AU -> ෞ)
     226: "\u0d82",              # ං  anusvara
     224: DEE,                   # deergha / al-lakuna (dual role, see legacy)
+    # body-face (bold) additions
+    166: "\u0db8",              # ම   (before-virama variant)
+    250: "\u0dd2",              # ි   (body variant)
+    195: "\u0db7",              # භ
+    241: "\u0dca\u200d\u0dba",  # ්‍ය  yansaya (e.g. අමාත්‍ය, ව්‍යාප, සංඛ්‍යා)
+    191: "\u0db3",              # ඳ
+    176: "\u0da2",              # ජ
+    169: "\u0d9b",              # ඛ
+    214: "\u0dbb\u0dd2",        # රි   (e.g. සිරිපාල)
+    243: "\u0daf\u0dd4",        # දු   (e.g. පානදුර, අවුරුදු)
+    162: "\u0db8",              # ම   (word-initial variant, e.g. මහතා)
+    137: "\u0db6",              # බ   (variant, e.g. තිබේද, කැබ්)
+    238: "\u0dd8",              # ෘ   (e.g. කෘෂික, ව්‍යාපෘති, සංස්කෘතික)
+    149: "\u0db8\u0dd2",        # මි  (e.g. පැමිණ)
+    249: "\u0dd3",              # ී   (variant, e.g. ව්‍යාපෘතීන්)
 }
 
 
@@ -100,7 +117,12 @@ def transliterate(bs):
     """One GDI/MSTT run's bytes -> logical Unicode Sinhala."""
     text = _legacy._fm_reorder(decode_bytes(bs))
     # a rakaransaya glyph is sometimes followed by an explicit al -> collapse
-    return text.replace("\u0dca\u200d\u0dbb\u0dca", "\u0dca\u200d\u0dbb")
+    text = text.replace("\u0dca\u200d\u0dbb\u0dca", "\u0dca\u200d\u0dbb")
+    # compose independent vowel + sign written as two pieces
+    text = (text.replace("\u0d85\u0dcf", "\u0d86")   # අ + ා -> ආ
+                .replace("\u0d85\u0dd0", "\u0d87")   # අ + ැ -> ඇ
+                .replace("\u0d85\u0dd1", "\u0d88"))  # අ + ෑ -> ඈ
+    return text
 
 
 def coverage(bs):

@@ -77,6 +77,16 @@ try:                               # 2006 GDI/MSTT high-byte fonts (mode 3)
 except ImportError:
     import gdi as _gdi
 
+try:                               # 2006 GDI/MSTT Tamil faces (mode 3, Tamil)
+    from . import tamil as _tamil
+except ImportError:
+    import tamil as _tamil
+
+try:                               # optional ML correction layer (correct=)
+    from . import correct as _correct
+except ImportError:
+    import correct as _correct
+
 __all__ = ["fix_pdf", "build_map", "apply_map", "apply_legacy", "apply_gdi"]
 
 
@@ -1075,11 +1085,11 @@ def font_is_gdi_simple(f):
                 return True
     return False
 
-def _gdi_run_bytes(instr, op):
+def _gdi_run_bytes(instr, op, mod=_gdi):
     """A show op's raw bytes plus spaces for big TJ inter-word gaps (as text)."""
     parts = []
     def emit(b):
-        parts.append(_gdi.transliterate(b))
+        parts.append(mod.transliterate(b))
     if op == "Tj":
         emit(bytes(instr.operands[0]))
     else:
@@ -1100,7 +1110,11 @@ def _gdi_raw_bytes(instr, op):
                 b += bytes(el)
     return b
 
-def _inject_actualtext_gdi_page(page, gdi_bases, wordfixes=None):
+def _inject_actualtext_gdi_page(page, font_module, wordfixes=None, correctors=None):
+    """font_module maps a qualifying BaseFont string -> the module (gdi/tamil)
+    whose table decodes it. correctors, if given, maps a script name
+    ('sinhala'/'tamil') -> a fluency scorer; the reranker then cleans the
+    recovered text before it becomes ActualText."""
     res = page.get("/Resources"); fonts = (res or {}).get("/Font", {})
     nb = {str(n): str(ff.get("/BaseFont", "")) for n, ff in (fonts.items() if fonts else [])}
     isg = {str(n): font_is_gdi_simple(ff) for n, ff in (fonts.items() if fonts else [])}
@@ -1113,11 +1127,18 @@ def _inject_actualtext_gdi_page(page, gdi_bases, wordfixes=None):
         o = str(instr.operator)
         if o == "Tf":
             cur = str(instr.operands[0]); out.append(instr); continue
-        if o in ("Tj", "TJ") and isg.get(cur) and nb.get(cur) in gdi_bases:
+        mod = font_module.get(nb.get(cur)) if isg.get(cur) else None
+        if o in ("Tj", "TJ") and mod is not None:
             raw = _gdi_raw_bytes(instr, o)
-            if raw.strip() and _gdi.coverage(raw) >= _GDI_MIN_COVERAGE:
-                text = _gdi_run_bytes(instr, o)
+            if raw.strip() and mod.coverage(raw) >= _GDI_MIN_COVERAGE:
+                text = _gdi_run_bytes(instr, o, mod)
                 text = _apply_wordfixes(text, wordfixes)
+                if text and correctors:
+                    scorer = correctors.get(getattr(mod, "SCRIPT", None))
+                    if scorer is not None:
+                        text = _correct.correct(
+                            text, mod.SCRIPT, scorer,
+                            margin=_correct.RERANK_MARGIN).text
                 if text:
                     props = Dictionary(ActualText=String(text))
                     out.append(ContentStreamInstruction([Name("/Span"), props], Operator("BDC")))
@@ -1128,18 +1149,19 @@ def _inject_actualtext_gdi_page(page, gdi_bases, wordfixes=None):
     if changed:
         page.Contents.write(pikepdf.unparse_content_stream(out))
 
-def apply_gdi(pdf, wordfixes=None, actualtext=True, verbose=False):
-    """Recover text from 2006 GDI/MSTT subset fonts, in place. Returns the number
-    of such fonts whose runs were rewritten (0 if none apply).
+def apply_gdi(pdf, wordfixes=None, actualtext=True, verbose=False, correctors=None):
+    """Recover text from 2006 GDI/MSTT subset fonts (Sinhala and Tamil), in place.
+    Returns the number of fonts rewritten (0 if none apply).
 
-    The gdi.py table is validated for the Sinhala MSTT face only. The Tamil and
-    bold MSTT faces in the same documents reuse the same byte codes, so a byte-
-    coverage test can't tell them apart -- decoding Tamil with the Sinhala table
-    yields Sinhala-looking junk. So a font qualifies only if its *decoded* text
-    actually reads as Sinhala (hits several common Sinhala words); everything
-    else is left untouched."""
-    # accumulate each candidate font's decoded text, then keep only the ones
-    # that read as Sinhala.
+    correctors, if given, maps 'sinhala'/'tamil' -> a fluency scorer; the ML
+    reranker then cleans each recovered run before injection (correct= in
+    fix_pdf). Omitted -> pure deterministic table output.
+
+    Each MSTT face gets decoded with both the Sinhala (gdi.py) and Tamil
+    (tamil.py) tables; a face is only rewritten with the table under which its
+    text actually reads as that script (few replacement chars, well-formed
+    marks). Faces neither table resolves are left untouched -- so nothing is
+    mangled, and Sinhala/Tamil are routed to the right table automatically."""
     per_font = {}
     for page in pdf.pages:
         res = page.get("/Resources"); fonts = (res or {}).get("/Font", {})
@@ -1156,20 +1178,33 @@ def apply_gdi(pdf, wordfixes=None, actualtext=True, verbose=False):
                 cur = str(instr.operands[0])
             elif o in ("Tj", "TJ") and isg.get(cur):
                 raw = _gdi_raw_bytes(instr, o)
-                if raw.strip() and _gdi.coverage(raw) >= _GDI_MIN_COVERAGE:
-                    per_font.setdefault(nb.get(cur), []).append(_gdi.transliterate(raw))
+                if raw.strip():
+                    per_font.setdefault(nb.get(cur), []).append(raw)
 
-    qualifying = {b for b, chunks in per_font.items()
-                  if b and _text_reads_as_sinhala("".join(chunks))}
-    if not qualifying:
+    # decide each font's script from its concatenated text
+    font_module = {}
+    for b, raws in per_font.items():
+        if not b:
+            continue
+        blob = b"".join(raws)
+        s_text = _gdi.transliterate(blob)
+        if _text_reads_as_sinhala(s_text):
+            font_module[b] = _gdi
+        else:
+            t_text = _tamil.transliterate(blob)
+            if _text_reads_as_tamil(t_text):
+                font_module[b] = _tamil
+    if not font_module:
         return 0
     if verbose:
-        print("GDI/MSTT Sinhala fonts recovered: "
-              + ", ".join(sorted(_fontname(b) for b in qualifying if b)))
+        for mod, label in ((_gdi, "Sinhala"), (_tamil, "Tamil")):
+            names = sorted(_fontname(b) for b, m in font_module.items() if m is mod and b)
+            if names:
+                print(f"GDI/MSTT {label} fonts recovered: " + ", ".join(names))
     if actualtext:
         for page in pdf.pages:
-            _inject_actualtext_gdi_page(page, qualifying, wordfixes)
-    return len(qualifying)
+            _inject_actualtext_gdi_page(page, font_module, wordfixes, correctors)
+    return len(font_module)
 
 # Real Sinhala decoded with the gdi.py table has almost no replacement chars and
 # its dependent marks nearly always follow a consonant; Tamil/bold faces decoded
@@ -1196,6 +1231,23 @@ def _text_reads_as_sinhala(text):
         return False
     return True
 
+_TAM_MARK = "\u0bbe-\u0bcd\u0b82"
+_RE_TMARK = _re.compile("[" + _TAM_MARK + "]")
+_RE_TGOODMARK = _re.compile("(?<=[\u0b95-\u0bb9])[" + _TAM_MARK + "]")
+
+def _text_reads_as_tamil(text):
+    """True if decoded text is really Tamil: few replacement chars, enough Tamil
+    letters, and dependent signs mostly sitting on a consonant."""
+    tam = sum(1 for c in text if "\u0b80" <= c <= "\u0bff")
+    if tam < 4:
+        return False
+    if text.count("\ufffd") / max(len(text), 1) > _GDI_MAX_REPL:
+        return False
+    marks = _RE_TMARK.findall(text)
+    if marks and len(_RE_TGOODMARK.findall(text)) / len(marks) < _GDI_MIN_MARKFRAC:
+        return False
+    return True
+
 
 # -----------------------------------------------------------------------------
 # PUBLIC API  --  the one call most users need
@@ -1203,7 +1255,8 @@ def _text_reads_as_sinhala(text):
 def fix_pdf(input_pdf, output_pdf="output.pdf", *,
             fonts_dir=None, fixes="bundled", wordfixes="bundled",
             legacy_fixes="bundled",
-            sinhala_heuristics=True, actualtext=True, verbose=False):
+            sinhala_heuristics=True, actualtext=True, verbose=False,
+            correct=False):
     """Recover copy-paste-correct text in a broken-encoding Sri-Lankan PDF.
 
     Handles both common failure modes automatically, in one pass:
@@ -1236,6 +1289,14 @@ def fix_pdf(input_pdf, output_pdf="output.pdf", *,
     actualtext  : inject ActualText for reordering (default True). If False,
                   only ToUnicode is rewritten.
     verbose     : print per-font match statistics.
+    correct     : optional ML correction of the mode-3 GDI/MSTT recovery
+                  (default False = pure deterministic table output, runs
+                  anywhere). True loads SinBERT (Sinhala) + MuRIL (Tamil) and
+                  reranks each recovered run's uncertain positions; or pass a
+                  {"sinhala": scorer_or_model_id, "tamil": ...} dict to supply
+                  your own. Needs the encoders available (GPU recommended) and
+                  is slower; the candidate set is closed so it only ever
+                  re-picks among valid readings, never rewrites confident text.
 
     Returns
     -------
@@ -1245,6 +1306,9 @@ def fix_pdf(input_pdf, output_pdf="output.pdf", *,
     fixes = _resolve_corrections(fixes, "fixes.json")
     wordfixes = _resolve_corrections(wordfixes, "wordfixes.json")
     legacy_overrides = _resolve_corrections(legacy_fixes, "legacy_fixes.json")
+
+    # resolve the optional ML correction layer once (False | True | dict)
+    correctors = _correct.resolve_correctors(correct, verbose=verbose)
 
     pdf = pikepdf.open(input_pdf)
 
@@ -1278,7 +1342,8 @@ def fix_pdf(input_pdf, output_pdf="output.pdf", *,
                             actualtext=actualtext, verbose=verbose)
 
     # --- mode 3: 2006 GDI/MSTT high-byte simple-font recovery ------------------
-    n_gdi = apply_gdi(pdf, wordfixes=wordfixes, actualtext=actualtext, verbose=verbose)
+    n_gdi = apply_gdi(pdf, wordfixes=wordfixes, actualtext=actualtext, verbose=verbose,
+                      correctors=correctors)
 
     if verbose and not has_type0 and not n_legacy and not n_gdi:
         print("No recoverable Sinhala/Tamil fonts found; output equals input.")
