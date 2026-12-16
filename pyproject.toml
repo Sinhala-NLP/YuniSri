@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "yunisri"
-version = "0.3.3"
+version = "0.3.4"
 description = "Make broken-encoding Sri-Lankan (Sinhala/Tamil) PDFs copy-paste-able without OCR, without changing their appearance."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -31,7 +31,8 @@ yunisri = "yunisri.fix_pdf_unicode:main"
 
 [project.urls]
 Homepage = "https://github.com/sinhala-nlp/yunisri"
-Issues = "https://github.com/sinhala-nlp/issues"
+Repository = "https://github.com/sinhala-nlp/yunisri"
+Issues = "https://github.com/sinhala-nlp/yunisri/issues"
 
 [tool.setuptools.packages.find]
 include = ["yunisri*"]

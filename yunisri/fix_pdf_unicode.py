@@ -465,6 +465,7 @@ def _embedded_selfmap(ttf, verbose_tag=None):
     cmap = ttf.getBestCmap() or {}
     rc = _reverse_cmap(ttf)
     rgsub = _reverse_gsub(ttf)
+    glyf = ttf["glyf"] if "glyf" in ttf else None
 
     is_sinh = any(0x0D80 <= u <= 0x0DFF for u in cmap)
     is_tam  = any(0x0B80 <= u <= 0x0BFF for u in cmap)
@@ -513,6 +514,17 @@ def _embedded_selfmap(ttf, verbose_tag=None):
             return "".join(chr(x) for x in rc[g])
         if g in rgsub:
             return "".join(resolve(x, depth + 1) for x in rgsub[g])
+        # Composite glyph (e.g. a precomposed consonant+virama like ச், or
+        # consonant+vowel-sign): the subsetter gives it an opaque name but keeps
+        # its component glyphs, which DO carry uniXXXX names. Concatenate the
+        # components' Unicode, in glyph order. This recovers the dependent-sign-
+        # bearing Tamil glyphs that would otherwise drop out (pulli especially).
+        if glyf is not None and g in glyf:
+            gl = glyf[g]
+            if getattr(gl, "isComposite", lambda: False)() and gl.components:
+                parts = [resolve(c.glyphName, depth + 1) for c in gl.components]
+                if all(parts):
+                    return "".join(parts)
         return ""
 
     g2u = {}
