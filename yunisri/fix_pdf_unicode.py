@@ -736,7 +736,8 @@ def _has_indic(cid_map):
     return False
 
 def apply_map(pdf, fmap, fixes=None, wordfixes=None,
-              sinhala_fix=True, actualtext=True, verbose=False):
+              sinhala_fix=True, actualtext=True, verbose=False,
+              min_coverage=0.70):
     """Rewrite ToUnicode + inject ActualText into an open pikepdf, in place.
 
     `fmap`      : {basefont: {cid(int|str): unicode}}   (from build_map)
@@ -745,6 +746,14 @@ def apply_map(pdf, fmap, fixes=None, wordfixes=None,
                   both normalise to the bare name so ONE fixes.json works across
                   documents (subset tags differ per file, glyph CIDs are stable).
     `wordfixes` : optional {broken_word: correct_word} whole-word overrides.
+    `min_coverage` : a font is only rewritten if this fraction of its USED glyphs
+                  was recovered. Below it, the recovery is too partial to trust --
+                  committing it would interleave recovered letters with the font's
+                  leftover garbage ToUnicode (worse, and misleadingly, than leaving
+                  it). Such a font is left untouched and (with verbose) flagged as
+                  needing a reference font for its script via fonts_dir=. Mirrors
+                  the per-run coverage guard in the GDI/MSTT path (mode 3). A
+                  hand-fix override in `fixes` exempts a font from this guard.
     """
     # Normalise incoming map to be keyed by OBJECT. build_map already returns
     # per-object keys; an external map.json (from the CLI) is keyed by BaseFont
@@ -769,6 +778,14 @@ def apply_map(pdf, fmap, fixes=None, wordfixes=None,
                 if _fontname(nm) == _fontname(base):
                     obj_map[k] = dict(jm); break
 
+    # Snapshot what build_map actually recovered from the fonts themselves, BEFORE
+    # hand-fixes are merged. The coverage guard below judges on this honest signal:
+    # hand-fixes are curated patches for already-mostly-recovered fonts and are
+    # keyed by CID, so applying them to a font we barely recovered (e.g. a Tamil
+    # subset with a different CID layout) would inflate coverage with wrong values.
+    recovered = {k: {c for c, v in m.items() if v and v.strip()}
+                 for k, m in obj_map.items()}
+
     # merge hand-fix overrides (by normalised font name -> all matching objects)
     if fixes:
         by_name = {}
@@ -789,6 +806,37 @@ def apply_map(pdf, fmap, fixes=None, wordfixes=None,
     if skipped and verbose:
         print(f"Left {len(skipped)} non-Indic font(s) untouched (their original "
               f"text layer is already correct).")
+
+    # Coverage guard: a font whose recovery covers too few of its USED glyphs is
+    # only PARTIALLY recovered -- committing it mixes recovered letters with the
+    # font's leftover (garbage) ToUnicode, which is worse and more misleading than
+    # not touching it. This happens when no reference font is available for that
+    # font's script (e.g. the bundled refs are Sinhala-only, so Tamil fonts like
+    # ArialUnicodeMS/Latha whose cmap+names are stripped can't be outline-matched).
+    # Leave such fonts untouched; fonts_dir= with a matching reference recovers them.
+    # Judge coverage on what build_map recovered from the fonts (pre-fixes), so a
+    # font the hand-fixes could only inflate with wrong cross-document CIDs is
+    # still correctly seen as partially recovered.
+    used_cids = collect_used_cids(pdf)
+    lowcov = []
+    for k in list(obj_map):
+        base = name_by_key.get(k, "")
+        used = used_cids.get(base, set())
+        if not used:
+            continue
+        rec = recovered.get(k, set())
+        covered = sum(1 for c in used if c in rec)
+        cov = covered / len(used)
+        if cov < min_coverage:
+            lowcov.append((k, base, cov, covered, len(used)))
+    for k, *_ in lowcov:
+        del obj_map[k]
+    if lowcov and verbose:
+        print(f"Left {len(lowcov)} partially-recovered font(s) untouched "
+              f"(coverage < {min_coverage:.0%}; supply a reference font for their "
+              f"script via fonts_dir= to recover them):")
+        for _, base, cov, cov_n, tot in sorted(lowcov, key=lambda r: r[2]):
+            print(f"    {_fontname(base):28} {cov:5.0%}  ({cov_n}/{tot} glyphs)")
 
     # 1) rewrite ToUnicode per mapped font (helps tools that ignore ActualText)
     for base, f in iter_font_objects(pdf):
@@ -1256,7 +1304,7 @@ def fix_pdf(input_pdf, output_pdf="output.pdf", *,
             fonts_dir=None, fixes="bundled", wordfixes="bundled",
             legacy_fixes="bundled",
             sinhala_heuristics=True, actualtext=True, verbose=False,
-            correct=False):
+            correct=False, min_coverage=0.70):
     """Recover copy-paste-correct text in a broken-encoding Sri-Lankan PDF.
 
     Handles both common failure modes automatically, in one pass:
@@ -1335,7 +1383,8 @@ def fix_pdf(input_pdf, output_pdf="output.pdf", *,
                   "any glyphs the embedded subset can't name by exact outline.")
         fmap = build_map(pdf, refs, verbose=verbose)
         apply_map(pdf, fmap, fixes=fixes, wordfixes=wordfixes,
-                  sinhala_fix=sinhala_heuristics, actualtext=actualtext, verbose=verbose)
+                  sinhala_fix=sinhala_heuristics, actualtext=actualtext, verbose=verbose,
+                  min_coverage=min_coverage)
 
     # --- mode 2: legacy FM/DL simple-font recovery ----------------------------
     n_legacy = apply_legacy(pdf, overrides=legacy_overrides, wordfixes=wordfixes,
