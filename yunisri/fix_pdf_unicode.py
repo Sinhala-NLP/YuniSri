@@ -960,6 +960,7 @@ def _inject_actualtext_page(page, obj_map, wordfixes=None, sinhala_fix=True):
                 continue
         out.append(instr)
     if changed:
+        pikepdf.Page(page).contents_coalesce()   # /Contents may be an array of streams
         page.Contents.write(pikepdf.unparse_content_stream(out))
 
 # A negative TJ adjustment larger (in magnitude) than this many thousandths of
@@ -1080,6 +1081,7 @@ def _inject_actualtext_legacy_page(page, legacy_bases, overrides=None, wordfixes
                 changed = True; continue
         out.append(instr)
     if changed:
+        pikepdf.Page(page).contents_coalesce()   # /Contents may be an array of streams
         page.Contents.write(pikepdf.unparse_content_stream(out))
 
 def apply_legacy(pdf, overrides=None, wordfixes=None, actualtext=True, verbose=False):
@@ -1207,6 +1209,7 @@ def _inject_actualtext_gdi_page(page, font_module, wordfixes=None, correctors=No
                     changed = True; continue
         out.append(instr)
     if changed:
+        pikepdf.Page(page).contents_coalesce()   # /Contents may be an array of streams
         page.Contents.write(pikepdf.unparse_content_stream(out))
 
 def apply_gdi(pdf, wordfixes=None, actualtext=True, verbose=False, correctors=None):
