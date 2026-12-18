@@ -482,7 +482,12 @@ def _embedded_selfmap(ttf, verbose_tag=None):
     """
     from collections import Counter
     order = ttf.getGlyphOrder()
-    cmap = ttf.getBestCmap() or {}
+    # getBestCmap() raises KeyError when the embedded subset carries no cmap table
+    # at all (common in PScript5/Distiller Type0 subsets); treat that as empty.
+    try:
+        cmap = ttf.getBestCmap() or {}
+    except KeyError:
+        cmap = {}
     rc = _reverse_cmap(ttf)
     rgsub = _reverse_gsub(ttf)
     glyf = ttf["glyf"] if "glyf" in ttf else None
@@ -1379,6 +1384,35 @@ def apply_gdi(pdf, wordfixes=None, actualtext=True, verbose=False, correctors=No
             if names:
                 print(f"GDI/MSTT {label} fonts recovered: " + ", ".join(names))
     if actualtext:
+        if correctors and any(v is not None for v in correctors.values()):
+            # The ML reranker scores one candidate sentence per ambiguous word site
+            # and runs a masked-LM forward pass PER TOKEN, so it is by far the slow
+            # step -- a large GDI/MSTT document can mean tens of thousands of
+            # sentences. Estimate the workload up front (no model needed) and wrap
+            # each scorer so the run reports progress instead of going silent.
+            import sys
+            est = {}
+            for b, raws in per_font.items():
+                mod = font_module.get(b)
+                sc = getattr(mod, "SCRIPT", None) if mod is not None else None
+                if sc is None or correctors.get(sc) is None:
+                    continue
+                for raw in raws:
+                    try:
+                        txt = _correct.count_candidates(mod.transliterate(raw), sc)
+                    except Exception:
+                        txt = 0
+                    est[sc] = est.get(sc, 0) + txt
+            total = sum(est.values())
+            parts = ", ".join(f"{k} {v:,}" for k, v in sorted(est.items()))
+            print(f"ML correction (correct=): ~{total:,} sentences to score"
+                  + (f" ({parts})" if parts else "")
+                  + ". This is the slow step -- one masked-LM forward pass per "
+                  "token; a GPU is strongly recommended for a document this size.",
+                  file=sys.stderr, flush=True)
+            correctors = {sc: (_correct.ProgressScorer(scorer, est.get(sc, 0), label=sc)
+                               if scorer is not None else None)
+                          for sc, scorer in correctors.items()}
         for page in pdf.pages:
             _inject_actualtext_gdi_page(page, font_module, wordfixes, correctors)
     return len(font_module)

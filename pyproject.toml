@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "yunisri"
-version = "0.3.6"
+version = "0.4.0"
 description = "Make broken-encoding Sri-Lankan (Sinhala/Tamil) PDFs copy-paste-able without OCR, without changing their appearance."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -25,6 +25,10 @@ dependencies = [
 # Only needed for the visual `report` / `diagnose` diagnostic commands.
 [project.optional-dependencies]
 diagnostics = ["pillow>=9", "freetype-py>=2.3"]
+# Needed for fix_pdf(..., image_match=True): renders embedded glyphs and shaped
+# reference aksharas to recover bold/ligature glyphs no byte-identical reference
+# can. Falls back silently (image matching skipped) if these are absent.
+imagematch = ["pillow>=9", "freetype-py>=2.3", "uharfbuzz>=0.37", "numpy>=1.23"]
 
 [project.scripts]
 yunisri = "yunisri.fix_pdf_unicode:main"

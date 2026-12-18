@@ -27,6 +27,14 @@ _BOX = 40            # normalised bitmap side
 _ACCEPT = 0.60       # minimum IoU to fill an unresolved glyph
 _OVERRIDE = 0.72     # higher bar to overturn an existing (wrong) resolution
 _MARGIN = 0.08       # best must beat 2nd-best by this much
+# "Rescue" mode for a font build_map recovered almost nothing (no usable reference
+# -- e.g. a PScript5/Distiller subset whose outlines match no bundled build). There
+# image matching is the ONLY signal and every glyph is a hole, so a best-IoU guess
+# against the document's own shapes beats leaving garbage: the margin is dropped
+# (Sinhala has many near-identical letters that otherwise collapse it) and a
+# slightly higher accept floor compensates.
+_RESCUE_COVERAGE = 0.50   # build_map resolved < this fraction of used -> rescue
+_RESCUE_ACCEPT = 0.62     # accept floor in rescue mode (no margin)
 
 # Tamil building blocks for candidate aksharas.
 _TA_CONS = [chr(c) for c in range(0x0B95, 0x0BBA)]          # க..ஹ
@@ -48,6 +56,23 @@ _SI_INDEP = [chr(c) for c in range(0x0D85, 0x0D97)]
 # Nothing Sinhala is excluded from solo rendering: the al-lakuna (U+0DCA) is a
 # distinct hook, not a bare dot, so it does not collide with punctuation.
 _SI_SKIP_SOLO = set()
+# Sinhala conjuncts (touching forms). A font stores each as a single ligature glyph
+# that no cons+sign akshara covers, so without these they stay holes. The two
+# systematic ones are rakaransaya (්‍ර) and yansaya (්‍ය), appended to any base;
+# plus a handful of frequent touching conjuncts (C1 virama ZWJ C2).
+_SI_RAKAR = "\u0dca\u200d\u0dbb"      # ්‍ර
+_SI_YANSA = "\u0dca\u200d\u0dba"      # ්‍ය
+_SI_CONJ_SUFFIXES = [_SI_RAKAR, _SI_YANSA]
+_SI_TOUCH = ["\u0d9a\u0dca\u200d\u0dc2",  # ක්‍ෂ
+             "\u0db1\u0dca\u200d\u0daf",  # න්‍ද
+             "\u0dab\u0dca\u200d\u0da9",  # ණ්‍ඩ
+             "\u0db8\u0dca\u200d\u0db6",  # ම්‍බ
+             "\u0daf\u0dca\u200d\u0db0",  # ද්‍ධ
+             "\u0dad\u0dca\u200d\u0dae",  # ත්‍ථ
+             "\u0db1\u0dca\u200d\u0db0",  # න්‍ධ
+             "\u0d9c\u0dca\u200d\u0db0",  # ග්‍ධ
+             "\u0dc3\u0dca\u200d\u0dad",  # ස්‍ත
+             "\u0dad\u0dca\u200d\u0dc0"]  # ත්‍ව
 
 
 def _available():
@@ -114,7 +139,8 @@ class _RefCandidates:
                          [c for c, _ in self._ft.get_chars()] or [])
         self.bitmaps = []     # list of (unicode_str, normalised_bitmap)
         self._build_script(_TA_CONS, _TA_SIGNS, _TA_INDEP, _TA_SKIP_SOLO)
-        self._build_script(_SI_CONS, _SI_SIGNS, _SI_INDEP, _SI_SKIP_SOLO)
+        self._build_script(_SI_CONS, _SI_SIGNS, _SI_INDEP, _SI_SKIP_SOLO,
+                           conj_suffixes=_SI_CONJ_SUFFIXES, conj_full=_SI_TOUCH)
 
     def _shape_render(self, text):
         import numpy as np
@@ -169,10 +195,12 @@ class _RefCandidates:
             return None
         return _norm(np.array(b.buffer, dtype=np.uint8).reshape(b.rows, b.width))
 
-    def _build_script(self, cons, signs, indep, skip_solo):
-        """Shape+render cons*sign aksharas, independent vowels, and standalone
-        signs for one script. Only builds what the reference font's cmap carries,
-        so a Tamil-only font contributes nothing for Sinhala and vice versa."""
+    def _build_script(self, cons, signs, indep, skip_solo,
+                      conj_suffixes=(), conj_full=()):
+        """Shape+render cons*sign aksharas, independent vowels, standalone signs,
+        and (optionally) conjunct ligatures for one script. Only builds what the
+        reference font's cmap carries, so a Tamil-only font contributes nothing for
+        Sinhala and vice versa."""
         if not any(ord(c) in self._cmap for c in cons):
             return
         for c in cons:
@@ -180,6 +208,14 @@ class _RefCandidates:
                 continue
             for s in signs:
                 self._add(c + s)
+            # conjunct forms built on this base (rakaransaya/yansaya); bare and with
+            # the common vowel signs, since the ligature often carries the vowel too
+            for suf in conj_suffixes:
+                self._add(c + suf)
+                for s in ("\u0dcf", "\u0dd2", "\u0dd3", "\u0dd9", "\u0dda"):
+                    self._add(c + suf + s)
+        for full in conj_full:
+            self._add(full)
         for v in indep:
             if ord(v) in self._cmap:
                 self._add(v)
@@ -254,6 +290,15 @@ def image_fill_map(pdf, fmap, ref_paths, objkey, used_cids, iter_fonts,
         # (IoU ~1 for the true akshara, <0.5 for others, confirmed by the margin)
         # to resolve holes the exact-outline path left blank -- whole-akshara
         # ligatures and lone matras a byte-identical reference can't reach.
+        # Adaptive confidence (see _RESCUE_* above): relax only when build_map
+        # barely recovered this font, so well-recovered fonts keep the strict margin
+        # that protects their few hole-fills from look-alike errors.
+        resolved = sum(1 for c in used
+                       if cur.get(c, "").strip()
+                       and not any("\ue000" <= ch <= "\uf8ff" for ch in cur.get(c, "")))
+        rescue = resolved < _RESCUE_COVERAGE * len(used)
+        margin_req = 0.0 if rescue else _MARGIN
+        accept_req = _RESCUE_ACCEPT if rescue else _ACCEPT
         got = ext = 0
         for cid in used:
             bm = _emb_bitmap(ft, cid)
@@ -275,7 +320,7 @@ def image_fill_map(pdf, fmap, ref_paths, objkey, used_cids, iter_fonts,
             ranked = sorted(by_text.items(), key=lambda kv: kv[1], reverse=True)
             best_t, best_v = ranked[0]
             second_v = ranked[1][1] if len(ranked) > 1 else 0.0
-            if (best_v - second_v) < _MARGIN:
+            if (best_v - second_v) < margin_req:
                 continue
             existing = cur.get(cid, "")
             # A Private-Use char is the font's own unmapped glyph leaking through
@@ -287,7 +332,7 @@ def image_fill_map(pdf, fmap, ref_paths, objkey, used_cids, iter_fonts,
             # PUA leaks (a bold masthead ligature with no ToUnicode). This is where
             # rendered-shape matching adds information no byte-identical reference can
             # (whole aksharas, lone matras).
-            if is_hole and best_v >= _ACCEPT:
+            if is_hole and best_v >= accept_req:
                 fmap.setdefault(key, {})[cid] = best_t
                 got += 1
             # It also COMPLETES a base consonant to its full akshara when the embedded
