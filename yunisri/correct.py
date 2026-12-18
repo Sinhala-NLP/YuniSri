@@ -253,6 +253,61 @@ def correct_lines(lines, script, scorer, **kw):
     return [correct(ln, script, scorer, **kw) for ln in lines]
 
 
+def count_candidates(line, script, *, max_candidates=16,
+                     handle_open=False, open_alphabet=None):
+    """How many candidate sentences correct() would send to the scorer for this
+    line -- the scorer's per-token forward passes dominate runtime, so summing
+    this over a document gives an up-front size estimate without loading a model.
+    Mirrors the slot/combo logic in correct(); counts the +1 current-word probe."""
+    sites = _unc.mask(line, script)
+    if not sites:
+        return 0
+    total = 0
+    for (ws, we), wsites in _word_sites(line, sites).items():
+        n = 1
+        any_slot = False
+        for s in wsites:
+            if s.kind == "length":
+                n *= max(1, len(list(s.candidates))); any_slot = True
+            elif s.kind == "open" and handle_open and open_alphabet:
+                n *= max(1, len(open_alphabet)); any_slot = True
+        if not any_slot:
+            continue
+        # correct() scores the capped candidate combos; the current reading is
+        # normally already one of them (the +1 probe fires only when the cap drops
+        # it, which is rare), so the cap is the right estimate.
+        total += min(n, max_candidates)
+    return total
+
+
+class ProgressScorer(ScorerBase):
+    """Wraps a scorer to report running progress against a total estimate. Used by
+    the correction pass so a long CPU run isn't silent (one masked-LM forward pass
+    per token means a large document can take hours without a GPU)."""
+
+    def __init__(self, inner, total, label="correction", step=0.05):
+        self.inner = inner
+        self.total = max(int(total), 1)
+        self.label = label
+        self.step = step
+        self.done = 0
+        self._next = step
+
+    def score_batch(self, sentences):
+        out = self.inner.score_batch(sentences)
+        self.done += len(sentences)
+        frac = self.done / self.total
+        if frac >= self._next or self.done >= self.total:
+            import sys
+            pct = min(frac, 1.0) * 100
+            print(f"  correction [{self.label}]: {min(self.done, self.total):,}/"
+                  f"{self.total:,} sentences (~{pct:.0f}%)",
+                  file=sys.stderr, flush=True)
+            while self._next <= frac:
+                self._next += self.step
+        return out
+
+
 def default_correctors(sinhala_model=None, tamil_model=None, device=None,
                        verbose=False):
     """Build the {script: scorer} map used by fix_pdf(correct=True).

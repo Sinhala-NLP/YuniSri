@@ -97,6 +97,26 @@ def _bundled_fonts_dir():
     """Absolute path to the fonts/ directory shipped inside the package."""
     return str(_ir.files(_PKG) / "fonts")
 
+def _font_files_for_imgmatch(paths):
+    """Expand reference dirs/files (plus the bundled fonts) to a deduped list of
+    font-file paths, for the image matcher (which needs file paths, not TTFont
+    objects)."""
+    import os, glob
+    exts = (".ttf", ".TTF", ".otf", ".OTF", ".ttc", ".TTC")
+    out, seen = [], set()
+    for p in list(paths) + [_bundled_fonts_dir()]:
+        files = []
+        if os.path.isdir(p):
+            for e in exts:
+                files += glob.glob(os.path.join(p, "*" + e))
+        elif os.path.isfile(p) and p.endswith(exts):
+            files = [p]
+        for f in files:
+            rp = os.path.realpath(f)
+            if rp not in seen:
+                seen.add(rp); out.append(f)
+    return out
+
 def _bundled_json(name):
     """Load a JSON file shipped inside the package, or None if absent."""
     try:
@@ -749,7 +769,7 @@ def _has_indic(cid_map):
 
 def apply_map(pdf, fmap, fixes=None, wordfixes=None,
               sinhala_fix=True, actualtext=True, verbose=False,
-              min_coverage=0.70):
+              min_coverage=0.70, image_match=False, image_ref_files=None):
     """Rewrite ToUnicode + inject ActualText into an open pikepdf, in place.
 
     `fmap`      : {basefont: {cid(int|str): unicode}}   (from build_map)
@@ -798,7 +818,9 @@ def apply_map(pdf, fmap, fixes=None, wordfixes=None,
     recovered = {k: {c for c, v in m.items() if v and v.strip()}
                  for k, m in obj_map.items()}
 
-    # merge hand-fix overrides (by normalised font name -> all matching objects)
+    # merge hand-fix overrides (by normalised font name -> all matching objects).
+    # Hand-fixes are keyed by CID and override build_map; for stable fonts
+    # (e.g. IskoolaPota) they correct genuine build_map errors, so they win here.
     if fixes:
         by_name = {}
         for key, m in fixes.items():
@@ -806,6 +828,29 @@ def apply_map(pdf, fmap, fixes=None, wordfixes=None,
         for k, base in name_by_key.items():
             if _fontname(base) in by_name:
                 obj_map.setdefault(k, {}).update(by_name[_fontname(base)])
+
+    # Rendered-shape (image) matching, applied LAST. It renders each embedded glyph
+    # and the shaped reference aksharas and compares them, so it is document-
+    # specific and FILLS glyphs neither build_map nor a hand-fix resolved -- whole-
+    # akshara ligatures and lone matras no byte-identical reference can reach
+    # (including bold masthead glyphs that leak through as PUA). It never overrides
+    # an already-resolved glyph (an isolated shape is ambiguous), so it cannot
+    # corrupt a correct build_map or hand-fix value. Glyphs it newly resolves are
+    # real recovery and count toward the coverage guard below.
+    if image_match and image_ref_files:
+        try:
+            from . import imgmatch as _imgmatch
+        except ImportError:
+            import imgmatch as _imgmatch
+        before = {k: dict(m) for k, m in obj_map.items()}
+        _imgmatch.image_fill_map(
+            pdf, obj_map, image_ref_files, _objkey, collect_used_cids(pdf),
+            lambda: iter_font_objects(pdf), font_is_type0_identity, verbose=verbose)
+        for k, m in obj_map.items():
+            prev = before.get(k, {})
+            for c, v in m.items():
+                if v and v.strip() and v != prev.get(c, ""):
+                    recovered.setdefault(k, set()).add(c)
 
     wordfixes = wordfixes or {}
 
@@ -914,6 +959,74 @@ def _fix_sinhala_vowels(text):
     text = _RE_V_C_OC.sub(_vco, text)
     return text
 
+# Tamil ர (ra, U+0BB0) and the aa-sign ா (U+0BBE) have near-identical glyph
+# shapes, so outline matching sometimes recovers a ர as ா. A ா is only valid
+# immediately after a base consonant and may not be followed by another sign,
+# so a ா in any other position is necessarily a misrecognised ர. Rewriting just
+# those (impossible) positions is safe -- it never touches a legitimate aa-sign.
+_TA_CONS_LO, _TA_CONS_HI = "\u0b95", "\u0bb9"
+_AA, _RA = "\u0bbe", "\u0bb0"
+_TA_IND2DEP = {                       # independent vowel -> its dependent sign
+    "\u0b86": "\u0bbe", "\u0b87": "\u0bbf", "\u0b88": "\u0bc0",
+    "\u0b89": "\u0bc1", "\u0b8a": "\u0bc2", "\u0b8e": "\u0bc6",
+    "\u0b8f": "\u0bc7", "\u0b90": "\u0bc8", "\u0b92": "\u0bca",
+    "\u0b93": "\u0bcb", "\u0b94": "\u0bcc",
+}
+
+def _fix_tamil_ra(text):
+    if not any("\u0b80" <= c <= "\u0bff" for c in text):
+        return text
+
+    def _is_sign(c):
+        return ("\u0bbe" <= c <= "\u0bcd") or c == "\u0bd7"
+
+    # Pass 1 (bare ா): a ா is only valid right after a base consonant and never
+    # before another sign; anywhere else it is a misrecognised ர. Doing this
+    # first repairs e.g. கோாிக்கை -> கோரிக்கை, where the stray ா sits after a
+    # legitimate ோ (so the composed-vowel pass below must not touch that ோ).
+    ch = list(text)
+    n = len(ch)
+    for i, c in enumerate(ch):
+        if c != _AA:
+            continue
+        prev = ch[i - 1] if i > 0 else ""
+        nxt = ch[i + 1] if i + 1 < n else ""
+        prev_is_cons = _TA_CONS_LO <= prev <= _TA_CONS_HI
+        if (not prev_is_cons) or _is_sign(nxt):
+            ch[i] = _RA
+
+    # Pass 2 (composed ொ/ோ): where the reorder already fused the misread ா into
+    # a two-part o/oo vowel (ொ = ெ+ா, ோ = ே+ா), that vowel ends up illegally
+    # followed by another sign. Split it back out: ொ+sign -> ெ ர +sign
+    # (e.g. அமொிக்க -> அமெரிக்க, தொிவித்து -> தெரிவித்து).
+    out = []
+    for i, c in enumerate(ch):
+        nxt = ch[i + 1] if i + 1 < len(ch) else ""
+        if c == "\u0bca" and _is_sign(nxt):        # ொ -> ெ ர
+            out.append("\u0bc6"); out.append(_RA)
+        elif c == "\u0bcb" and _is_sign(nxt):      # ோ -> ே ர
+            out.append("\u0bc7"); out.append(_RA)
+        else:
+            out.append(c)
+
+    # Pass 3 (au vowel): the au-mark's right part is misrecovered as the
+    # independent letter எ, so ௌ surfaces as ெ+எ. Recompose: ெஎ -> ௌ
+    # (e.g. கெஎரவ -> கௌரவ "Honourable", பெஎத்த -> பௌத்த). Run before Pass 4 so
+    # the எ here isn't first turned into a bare ெ.
+    s = "".join(out).replace("\u0bc6\u0b8e", "\u0bcc")
+
+    # Pass 4 (independent vowel for dependent sign): an independent vowel directly
+    # after a LIVE base consonant can't begin a syllable there, so it is a
+    # misrecognised dependent sign -> map it (ரஊப் -> ரூப், i.e. ஊ->ூ). A vowel
+    # after a pulli or another sign is left alone -- those are word-joins or
+    # names (ஹெட்டிஆரச்சி, தான்உண்டல்), not this confusion.
+    ch2 = list(s)
+    for i in range(1, len(ch2)):
+        dep = _TA_IND2DEP.get(ch2[i])
+        if dep and _TA_CONS_LO <= ch2[i - 1] <= _TA_CONS_HI:
+            ch2[i] = dep
+    return "".join(ch2)
+
 def _apply_wordfixes(text, wordfixes):
     if not wordfixes:
         return text
@@ -951,6 +1064,7 @@ def _inject_actualtext_page(page, obj_map, wordfixes=None, sinhala_fix=True):
             if sinhala_fix:
                 text = _fix_sinhala_vowels(text)        # then generic repair
                 text = _apply_wordfixes(text, wordfixes)  # catch final-form keys
+            text = _fix_tamil_ra(text)                  # ர/ா look-alike repair (Tamil-only)
             if text:
                 props = Dictionary(ActualText=String(text))
                 out.append(ContentStreamInstruction([Name("/Span"), props], Operator("BDC")))
@@ -1319,7 +1433,7 @@ def fix_pdf(input_pdf, output_pdf="output.pdf", *,
             fonts_dir=None, fixes="bundled", wordfixes="bundled",
             legacy_fixes="bundled",
             sinhala_heuristics=True, actualtext=True, verbose=False,
-            correct=False, min_coverage=0.70):
+            correct=False, min_coverage=0.70, image_match=False):
     """Recover copy-paste-correct text in a broken-encoding Sri-Lankan PDF.
 
     Handles both common failure modes automatically, in one pass:
@@ -1397,9 +1511,19 @@ def fix_pdf(input_pdf, output_pdf="output.pdf", *,
                   "themselves. Pass fonts_dir= (e.g. C:\\Windows\\Fonts) to resolve "
                   "any glyphs the embedded subset can't name by exact outline.")
         fmap = build_map(pdf, refs, verbose=verbose)
+
+        # Optional build-tolerant recovery: resolve glyphs the exact-outline path
+        # left unresolved (bold faces that are a different build of the reference,
+        # or whole-akshara ligature glyphs) by rendered-shape matching. This is
+        # document-specific and shape-verified, so it is the most reliable signal
+        # and runs LAST inside apply_map -- after hand-fixes -- so it can overturn
+        # a wrong cross-document fix as well as fill holes (see apply_map).
+        image_ref_files = _font_files_for_imgmatch(paths) if image_match else None
+
         apply_map(pdf, fmap, fixes=fixes, wordfixes=wordfixes,
                   sinhala_fix=sinhala_heuristics, actualtext=actualtext, verbose=verbose,
-                  min_coverage=min_coverage)
+                  min_coverage=min_coverage,
+                  image_match=image_match, image_ref_files=image_ref_files)
 
     # --- mode 2: legacy FM/DL simple-font recovery ----------------------------
     n_legacy = apply_legacy(pdf, overrides=legacy_overrides, wordfixes=wordfixes,
